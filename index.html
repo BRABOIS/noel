@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>La Course aux étoiles de Noël</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#fbf4df;background:#081a24;font:16px system-ui,sans-serif}main{max-width:1060px;margin:auto;padding:28px 16px 48px}header{display:flex;justify-content:space-between;align-items:end;gap:14px;flex-wrap:wrap;margin-bottom:24px}h1{font:clamp(2rem,6vw,4rem) Georgia,serif;color:#ffdd88;margin:0}h2{font:1.55rem Georgia,serif;margin:0 0 12px}p{margin:8px 0}.layout{display:grid;grid-template-columns:1.35fr 1fr;gap:16px}.card{background:#102b36;border:1px solid #33515b;border-radius:20px;padding:16px;margin-bottom:16px}.days{display:grid;grid-template-columns:repeat(6,1fr);gap:6px}button,select{font:inherit;border:1px solid #5b7780;border-radius:10px;padding:9px;color:inherit;background:#173c48;cursor:pointer}button:disabled{opacity:.42;cursor:default}button.active,.primary{background:#ffdd88;color:#251b0d;border-color:#ffdd88;font-weight:bold}button:focus-visible,select:focus-visible,canvas:focus-visible{outline:3px solid #ffdd88;outline-offset:3px}canvas{width:100%;height:auto;display:block;border-radius:14px;background:#102e42;touch-action:pan-y}canvas.playing{touch-action:none}.bar,.actions,li{display:flex;justify-content:space-between;align-items:center;gap:8px}.actions{flex-wrap:wrap;margin-top:12px}.bar{margin-bottom:8px}ol,ul{padding:0;list-style:none}li{padding:8px 0;border-bottom:1px solid #31515a}.muted{color:#c3d6d7;font-size:.9rem}.notice{min-height:1.6em;color:#ffdd88}details{margin-top:12px}input{max-width:100%;padding:8px;margin:4px} [hidden]{display:none!important}@media(max-width:700px){.layout{grid-template-columns:1fr}main{padding-top:16px}}
+</style></head>
+<body><main><header><h1>La Course aux étoiles de Noël</h1><label>Joueur <select id="player"></select></label></header>
+<div class="layout"><div>
+<section class="card"><div class="bar"><strong id="stage"></strong><strong id="points">0 pt</strong><strong id="time">30 s</strong></div>
+<canvas id="field" width="480" height="340" tabindex="0" aria-label="Terrain de jeu. Déplace le panier avec les flèches ou avec le doigt."></canvas>
+<p class="muted">⭐ +3 · 🎁 +1 · ❄️ −2 · Déplace le panier avec le doigt ou les flèches.</p>
+<div class="actions"><button id="play" class="primary">Jouer · 30 s</button><div id="invite" hidden><label>Défier <select id="opponent"></select></label> <button id="send">Créer le défi</button></div></div><p class="notice" id="message" aria-live="polite"></p><input id="share" aria-label="Lien du défi" readonly hidden></section>
+</div><aside><section class="card"><h2>Calendrier de l’Avent</h2><div class="days" id="days"></div></section>
+<section class="card"><h2>Classement</h2><div class="actions"><button id="daily">Jour</button><button id="season">Général</button></div><ol id="ranks"></ol><p class="muted" id="mode"></p></section>
+<section class="card"><h2>Défis reçus</h2><ul id="inbox"></ul><details><summary>Synchronisation familiale</summary><form id="setup"><label>URL du projet <input id="endpoint" type="url" required></label><label>Clé publique <input id="key" required></label><label>Code famille <input id="room" required minlength="20"></label><button>Connecter</button></form><button id="shareRoom" hidden>Copier le lien famille</button></details></section>
+</aside></div></main>
+<script>
+'use strict';
+const names=['Eric','Alice','Agathe','Grégoire','Paul-Arnaud','Stanislas','Charles'];
+const el=id=>document.getElementById(id);
+const canvas=el('field'), ctx=canvas.getContext('2d');
+const width=canvas.width, height=canvas.height, basketY=height-34;
+const parts=Object.fromEntries(new Intl.DateTimeFormat('fr-FR',{timeZone:'Europe/Paris',year:'numeric',month:'numeric',day:'numeric'}).formatToParts().map(p=>[p.type,+p.value]));
+const year=parts.year;
+const unlocked=parts.month===12 ? Math.min(parts.day,24) : 0;
+const storage='course-noel-'+year;
+function read(key,fallback){try{return JSON.parse(localStorage.getItem(key))??fallback;}catch{return fallback;}}
+function write(key,value){localStorage.setItem(key,JSON.stringify(value));}
+function config(value){return value && /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(value.url) && /^[\w.-]+$/.test(value.key) && /^[\w-]{20,128}$/.test(value.room) ? value : null;}
+const hash=new URLSearchParams(location.hash.slice(1));
+let connection=config(read('course-noel-connexion',null));
+try{const incoming=config(JSON.parse(hash.get('famille')));if(incoming){connection=incoming;write('course-noel-connexion',connection);hash.delete('famille');history.replaceState(null,'',location.pathname+location.search+(hash.size?'#'+hash:''));}}catch{}
+let player=read('course-noel-joueur',0);
+let day=unlocked||1, daily=true, running=false, lastScore=null, active=null, remote=null;
+let scores=read(storage+'-scores',{}), challenges=read(storage+'-defis',[]);
+let basket=width/2, score=0, items=[], elapsed=0, spawned=0, rng, start=0, previous=0;
+const keys=new Set();
+for(const [id,name] of names.entries()) el('player').add(new Option(name,id));
+el('player').value=player;
+const say=message=>{el('message').textContent=message;};
+const points=n=>n+' pt'+(Math.abs(n)===1?'':'s');
+function reset(){lastScore=null;el('invite').hidden=true;el('share').hidden=true;el('points').textContent='0 pt';el('time').textContent='30 s';}
+function validChallenge(c){return c&&typeof c.id==='string'&&c.year===year&&Number.isInteger(c.day)&&c.day>=1&&c.day<=unlocked&&Number.isInteger(c.from)&&Number.isInteger(c.to)&&names[c.from]&&names[c.to]&&c.from!==c.to&&Number.isInteger(c.target)&&Math.abs(c.target)<=250;}
+try{
+  const c=JSON.parse(hash.get('defi'));
+  if(validChallenge(c)){
+    if(!challenges.some(d=>d.id===c.id)) challenges.push(c);
+    write(storage+'-defis',challenges);player=c.to;el('player').value=player;day=c.day;
+  }
+}catch{}
+async function rpc(action,data={}){
+  const current=connection;
+  const response=await fetch(current.url+'/rest/v1/rpc/course_noel',{method:'POST',headers:{apikey:current.key,'Content-Type':'application/json'},body:JSON.stringify({p_room:current.room,p_year:year,p_action:action,p_data:data})});
+  if(!response.ok) throw Error('Synchronisation indisponible');
+  const result=await response.json();
+  if(current===connection){remote=result;render();}
+}
+function refresh(){if(connection)rpc('read').catch(()=>{el('mode').textContent='Synchronisation indisponible · records locaux affichés.';});}
+function choose(next,challenge=null){
+  if(running||next>unlocked)return;
+  day=next;active=challenge;reset();say(challenge?names[challenge.from]+' te défie de dépasser '+points(challenge.target)+'.':'');render();draw();
+}
+function render(){
+  el('stage').textContent=day+' décembre';
+  el('play').disabled=running||!unlocked;
+  el('player').disabled=running;
+  el('daily').classList.toggle('active',daily);el('season').classList.toggle('active',!daily);
+  el('days').replaceChildren();
+  for(let n=1;n<=24;n++){
+    const b=document.createElement('button');b.textContent=n;b.disabled=running||n>unlocked;b.classList.toggle('active',n===day);b.setAttribute('aria-label',n+' décembre');b.setAttribute('aria-pressed',String(n===day));b.onclick=()=>choose(n);el('days').append(b);
+  }
+  const combined={...scores};
+  for(const [key,value] of Object.entries(remote?.scores??{})) combined[key]=Math.max(combined[key]??-Infinity,value);
+  const rows=names.map((name,i)=>{
+    const entries=Object.entries(combined).filter(([key])=>key.startsWith(i+'-'));
+    return [name,daily?combined[i+'-'+day]:entries.length?entries.reduce((sum,[,n])=>sum+n,0):undefined];
+  }).sort((a,b)=>(b[1]??-Infinity)-(a[1]??-Infinity));
+  el('ranks').replaceChildren(...rows.map(([name,value])=>{
+    const row=document.createElement('li'), label=document.createElement('span'), total=document.createElement('strong');
+    label.textContent=name;total.textContent=value===undefined?'—':points(value);row.append(label,total);return row;
+  }));
+  el('mode').textContent=connection?(remote?'Classement synchronisé':'Connexion au classement…'):'Scores sur cet appareil · défis par lien';
+  const all=new Map([...challenges,...(remote?.challenges??[])].filter(validChallenge).map(c=>[c.id,c]));
+  const received=[...all.values()].filter(c=>c.to===player);
+  el('inbox').replaceChildren(...received.map(c=>{
+    const row=document.createElement('li'), label=document.createElement('span'), b=document.createElement('button');
+    label.textContent=names[c.from]+' · '+c.day+' déc. · '+points(c.target);
+    b.textContent='Relever';b.disabled=running;b.onclick=()=>choose(c.day,c);row.append(label,b);return row;
+  }));
+  if(!received.length){const li=document.createElement('li');li.textContent='Aucun défi reçu';el('inbox').append(li);}
+  el('shareRoom').hidden=!connection;
+}
+function draw(){
+  const sky=ctx.createLinearGradient(0,0,0,height);sky.addColorStop(0,'#0c253b');sky.addColorStop(1,'#26566a');
+  ctx.fillStyle=sky;ctx.fillRect(0,0,width,height);
+  for(let n=0;n<56;n++){
+    ctx.fillStyle=n%8===0?'#ffe4a0':'#a0c5d4';ctx.beginPath();ctx.arc((n*137+59)%width,(n*89+13)%height,n%8===0?1.8:0.9,0,Math.PI*2);ctx.fill();
+  }
+  for(const item of items){
+    ctx.font='25px system-ui';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(item.symbol,item.x,item.y);
+  }
+  ctx.fillStyle='#ffdd88';ctx.fillRect(basket-35,basketY,70,6);
+  ctx.fillStyle='#b97641';ctx.beginPath();ctx.moveTo(basket-32,basketY+6);ctx.lineTo(basket+32,basketY+6);ctx.lineTo(basket+25,basketY+25);ctx.lineTo(basket-25,basketY+25);ctx.fill();
+}
+function randomFor(seed){
+  let state=seed>>>0;
+  return ()=>{state=(Math.imul(1664525,state)+1013904223)>>>0;return state/4294967296;};
+}
+function move(x){basket=Math.max(35,Math.min(width-35,x));}
+function frame(now){
+  if(!running)return;
+  elapsed=Math.min(30,(now-start)/1000);
+  const dt=Math.min(.05,(now-previous)/1000);previous=now;
+  move(basket+((keys.has('ArrowRight')?1:0)-(keys.has('ArrowLeft')?1:0))*420*dt);
+  while(spawned<=elapsed&&spawned<29){
+    const type=rng(), x=24+rng()*(width-48), speed=type<.20?178:158;
+    items.push({x,y:-14,at:spawned,speed:speed*(spawned>=20?1.5:1),symbol:type<.20?'❄️':type<.62?'🎁':'⭐',value:type<.20?-2:type<.62?1:3});
+    spawned+=spawned>=20?.38:.63;
+  }
+  items=items.filter(item=>{
+    const y=-14+(elapsed-item.at)*item.speed;
+    if(item.y<basketY&&y>=basketY&&Math.abs(item.x-basket)<42){score+=item.value;return false;}
+    item.y=y;return y<height+15;
+  });
+  el('points').textContent=points(score);el('time').textContent=Math.ceil(30-elapsed)+' s';draw();
+  if(elapsed>=30)finish();else requestAnimationFrame(frame);
+}
+function play(){
+  if(running||day>unlocked)return;
+  reset();running=true;score=0;items=[];spawned=0;basket=width/2;rng=randomFor(year*31+day);
+  start=performance.now();previous=start;canvas.classList.add('playing');canvas.focus({preventScroll:true});say('');render();requestAnimationFrame(frame);
+}
+function finish(){
+  running=false;canvas.classList.remove('playing');keys.clear();items=[];draw();lastScore=score;
+  const record=player+'-'+day, best=score>(scores[record]??-Infinity);
+  if(best){scores[record]=score;write(storage+'-scores',scores);}
+  const outcome=active?(score>active.target?' · Défi gagné !':score===active.target?' · Égalité !':' · Défi à retenter.'):'';
+  say('Partie terminée · '+points(score)+(best?' · Record sur cet appareil':'')+outcome);
+  el('opponent').replaceChildren(...names.flatMap((name,i)=>i===player?[]:[new Option(name,i)]));el('invite').hidden=false;render();
+  if(connection)rpc('score',{player,day,score}).catch(()=>{el('mode').textContent='Score enregistré sur cet appareil. Rejoue pour synchroniser.';});
+}
+function shareLink(params){
+  const url=new URL(location.href);url.hash=params.toString();const input=el('share');input.value=url.href;input.hidden=false;input.focus();input.select();
+  navigator.clipboard?.writeText(url.href).catch(()=>{});
+}
+el('send').onclick=async()=>{
+  if(lastScore===null||running)return;
+  const c={id:crypto.randomUUID?.()??Date.now()+'-'+Math.random(),year,day,from:player,to:+el('opponent').value,target:lastScore};
+  challenges.push(c);write(storage+'-defis',challenges);
+  const params=new URLSearchParams({defi:JSON.stringify(c)});
+  if(connection){params.set('famille',JSON.stringify(connection));try{await rpc('challenge',c);}catch{}}
+  shareLink(params);say('Défi pour '+names[c.to]+' · partage le lien ci-dessous.');render();
+};
+el('setup').onsubmit=event=>{
+  event.preventDefault();
+  const next=config({url:el('endpoint').value.trim().replace(/\/$/,''),key:el('key').value.trim(),room:el('room').value.trim()});
+  if(!next){say('Vérifie l’URL Supabase, la clé publique et le code famille.');return;}
+  connection=next;remote=null;write('course-noel-connexion',next);refresh();render();
+};
+el('shareRoom').onclick=()=>{shareLink(new URLSearchParams({famille:JSON.stringify(connection)}));say('Lien famille à partager.');};
+el('player').onchange=()=>{player=+el('player').value;write('course-noel-joueur',player);choose(day);refresh();};
+el('daily').onclick=()=>{daily=true;render();};el('season').onclick=()=>{daily=false;render();};
+el('play').onclick=play;
+canvas.addEventListener('keydown',e=>{if(running&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();keys.add(e.key);}});
+window.addEventListener('keyup',e=>keys.delete(e.key));window.addEventListener('blur',()=>keys.clear());
+function pointer(e){const rect=canvas.getBoundingClientRect();move((e.clientX-rect.left)*width/rect.width);}
+canvas.addEventListener('pointerdown',e=>{if(running){canvas.setPointerCapture(e.pointerId);pointer(e);}});
+canvas.addEventListener('pointermove',e=>{if(running&&(e.pointerType==='mouse'||canvas.hasPointerCapture(e.pointerId)))pointer(e);});
+if(!unlocked)say('La première case ouvre le 1er décembre.');
+render();draw();refresh();setInterval(()=>{if(!running)refresh();},20000);
+</script></body></html>
